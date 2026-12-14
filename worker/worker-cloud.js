@@ -46,10 +46,38 @@ async function extractPdfTexts(raw) {
   return out.join("\n\n");
 }
 
-// Client mobile from ticket text (10-digit after CONTACT/Mobile labels; skips agency landline patterns poorly — best-effort).
-function extractClientMobile(text) {
-  const ms = [...text.matchAll(/(?:CONTACT|MOBILE|PHONE)\s*:?\s*(?:\+?91[\s-]?)?([6-9]\d{9})\b/gi)].map((x) => x[1]);
-  return ms.length ? ms[ms.length - 1] : null; // last CONTACT is usually the passenger's on these layouts
+// Client mobile from ticket text. Reads every number after a contact label in any common layout
+// (Mobile: 98765 43210 · Phone : 91*9876543210 · Contact No. +91-9876543210) and drops the agency's own numbers:
+// its WhatsApp/owner phone, plus any number that sits on 5+ different bookings (the agency's own staff number in the PNR).
+function last10(x) { const d = String(x || "").replace(/\D/g, ""); return d.length >= 10 ? d.slice(-10) : ""; }
+function mobileCandidates(text) {
+  const out = [];
+  const re = /(?:contact|mobile|mob|phone|tel|cell|ph)\b[^\d\n]{0,25}?(?:\+?91[\s*\-]*|0)?([6-9]\d{4}[\s-]?\d{5})(?!\d)/gi;
+  for (const m of String(text || "").matchAll(re)) {
+    if (/contact\s+us|call\s+us|help\s*desk|customer\s+care|call\s+cent/i.test(m[0])) continue;
+    const d = m[1].replace(/\D/g, ""); if (!out.includes(d)) out.push(d);
+  }
+  return out;
+}
+const SHARED_NUMS = new Map(); // agencyId -> Set of numbers found on 5+ bookings
+function agencyOwnNumbers(agency) {
+  const s = new Set(SHARED_NUMS.get(agency?.id) || []);
+  for (const k of ["whatsapp", "owner_phone"]) if (last10(agency?.[k])) s.add(last10(agency[k]));
+  return s;
+}
+function isAgencyNumber(agency, n) { return Boolean(n) && agencyOwnNumbers(agency).has(last10(n)); }
+function extractClientMobile(text, agency = null) {
+  const own = agencyOwnNumbers(agency);
+  const ms = mobileCandidates(text).filter((n) => !own.has(n));
+  return ms.length ? ms[ms.length - 1] : null; // last one is usually the passenger's on these layouts
+}
+async function refreshSharedNumbers() {
+  for (const a of AGENCIES) {
+    const { data } = await sb.from("bookings").select("pnr,mobile").eq("agency_id", a.id).not("mobile", "is", null).limit(10000).then((x) => x, () => ({}));
+    const cnt = new Map();
+    for (const r of data || []) { const n = last10(r.mobile); if (n) cnt.set(n, (cnt.get(n) || 0) + 1); }
+    SHARED_NUMS.set(a.id, new Set([...cnt].filter(([, c]) => c >= 5).map(([n]) => n)));
+  }
 }
 
 // ---------- config ----------
@@ -308,7 +336,7 @@ async function sendAlertToClient(alertId, { mobile = null, actor = "telegram", f
     await sb.from("bookings").update({ mobile: String(mobile).replace(/[^\d+]/g, "") }).eq("agency_id", al.agency_id).eq("pnr", al.pnr).then(() => {}, () => {});
   } else {
     const { data: bk } = await sb.from("bookings").select("mobile").eq("agency_id", al.agency_id).eq("pnr", al.pnr).maybeSingle();
-    if (bk?.mobile) target = bk.mobile;
+    if (bk?.mobile && !isAgencyNumber(ag, bk.mobile)) target = bk.mobile;
     else if (fallbackOwner && (ag?.whatsapp || ag?.owner_phone)) { target = ag.whatsapp || ag.owner_phone; who = "agency owner"; }
   }
   if (!target) return { ok: false, err: "No client mobile on file — enter it" };
@@ -378,6 +406,7 @@ async function loadAgencies() {
   if (ext.error) ext = await sb.from("agencies").select("id,status,auto_send");
   if (!ext.error) { const m = new Map(ext.data.map((x) => [x.id, x])); for (const a of AGENCIES) { const x = m.get(a.id) || {}; Object.assign(a, { status: x.status || "active", auto_send: Boolean(x.auto_send), agent_wa_notify: x.agent_wa_notify ?? null, paid_until: x.paid_until || null }); } }
   DEFAULT_AGENCY = AGENCIES.find((a) => a.slug === CFG.agencySlug) || AGENCIES[0] || null;
+  refreshSharedNumbers().catch((e) => console.error("[shared-nums]", e.message));
   console.log(`[agencies] loaded ${AGENCIES.length} (default: ${DEFAULT_AGENCY?.name})`);
 }
 
@@ -769,7 +798,6 @@ async function handleParsed(agency, parsed, subject, messageId) {
   const tag = `🏢 ${esc(agency.name)}`;
 
   if (parsed.kind === "TICKET" && parsed.pnr) {
-    const mobile = extractClientMobile((parsed.raw && parsed.raw.subject ? "" : "") + JSON.stringify(parsed) ) || null;
     const bodyMobile = parsed._bodyMobile || null;
     const { data: prev } = await sb.from("bookings").select("passengers,segments,airline").eq("agency_id", agency.id).eq("pnr", parsed.pnr).maybeSingle();
     const revision = prev ? diffItinerary(prev.segments || [], parsed.segments || []) : null;
@@ -844,7 +872,7 @@ async function handleParsed(agency, parsed, subject, messageId) {
       const { data: b } = await sb.from("bookings").select("passengers,mobile,segments").eq("agency_id", agency.id).eq("pnr", parsed.pnr).maybeSingle();
       if (b) {
         if ((!parsed.passengers || !parsed.passengers.length) && b.passengers?.length) parsed.passengers = b.passengers;
-        parsed.clientMobile = b.mobile || null;
+        parsed.clientMobile = (b.mobile && !isAgencyNumber(agency, b.mobile)) ? b.mobile : null;
         enrichOldTiming(parsed, b.segments);
         fixNewAirport(parsed, b.segments);
       }
@@ -1140,7 +1168,7 @@ async function processRawInner(raw, mid, subject, forcedAgency = null, opts = {}
       const parsed = await parseEmail(raw, { ai: Boolean(CFG.anthropicKey), apiKey: CFG.anthropicKey || undefined, email });
       if (parsed.source === "ai-error") throw new AiDown(parsed.aiError);
       if (parsed.kind === "TICKET" && parsed.pnr) {
-        await upsertBooking(agency.id, parsed, extractClientMobile(email.body) ? { mobile: extractClientMobile(email.body) } : {});
+        { const bm = extractClientMobile(email.body, agency); await upsertBooking(agency.id, parsed, bm ? { mobile: bm } : {}); }
         await logMail(agency.id, mid, subject, "backfill-ticket", parsed.pnr);
         console.log(`[backfill] ${agency.slug} ticket ${parsed.pnr} (${(parsed.passengers||[]).length} pax)`);
         return true;
@@ -1163,7 +1191,7 @@ async function processRawInner(raw, mid, subject, forcedAgency = null, opts = {}
       const total = (email.body.match(/===== CAPTURE/g) || []).length;
       for (const one of all) {
         one.kind = "SCHEDULE_CHANGE"; one.confidence = 0.95; one.source = "template:galileo-queue-v1";
-        if (one.phone && one.pnr) await upsertBooking(agency.id, one, { mobile: one.phone });
+        if (one.phone && one.pnr && !isAgencyNumber(agency, one.phone)) await upsertBooking(agency.id, one, { mobile: one.phone });
         await handleParsed(agency, one, subject, `${mid}#${one.pnr}`);
       }
       await logMail(agency.id, mid, subject, "queue-sweep", `${total} scanned, ${all.length} changes`);
@@ -1172,7 +1200,7 @@ async function processRawInner(raw, mid, subject, forcedAgency = null, opts = {}
       const parsed = await parseEmail(raw, { ai: Boolean(CFG.anthropicKey), apiKey: CFG.anthropicKey || undefined, email });
       if (parsed.source === "ai-error") throw new AiDown(parsed.aiError);
       if (CFG.anthropicKey) aiOk();
-      parsed._bodyMobile = extractClientMobile(email.body);
+      parsed._bodyMobile = extractClientMobile(email.body, agency);
       let linked = null;
       if (parsed.source === "ai-not-booking") linked = await findLinkedBooking(agency, email);
       if (parsed.source === "ai-not-booking" && linked) {

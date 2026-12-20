@@ -1965,9 +1965,21 @@ Reason: ${esc(why)}`);
 }
 
 // ---------- main ----------
+// Never let one bad mail or a failed network call take the whole server down: log it, tell Telegram, keep running.
+let LAST_CRASH_NOTE = 0;
+function crashNote(kind, e) {
+  console.error(`[${kind}]`, e && e.stack || e);
+  if (Date.now() - LAST_CRASH_NOTE < 600000) return; LAST_CRASH_NOTE = Date.now();
+  adminCard(`⚠️ <b>Server error caught</b> (${kind}) — still running\n${esc(String(e && e.message || e).slice(0, 300))}`).catch(() => {});
+}
+process.on("unhandledRejection", (e) => crashNote("unhandledRejection", e));
+process.on("uncaughtException", (e) => crashNote("uncaughtException", e));
+
 (async () => {
   await require("./migrate")().catch((e) => adminCard(`⚠️ Database update failed: ${esc(e.message)}`).catch(() => {}));
   await loadAgencies();
+  for (let i = 0; !DEFAULT_AGENCY && i < 30; i++) { console.error("[start] agencies not loaded yet — retrying in 20s"); await new Promise((r) => setTimeout(r, 20000)); await loadAgencies(); }
+  startHttp(); // answer /health and the dashboard straight away, before the slower start-up jobs
   requeueUnparsed().catch((e) => console.error("[requeue]", e.message));
   loadSupportGmail().catch(() => {});
   setTimeout(selfTestAfterUpdate, 10 * 60000); // every deploy restarts the worker → test the new code on real mails
@@ -2001,6 +2013,5 @@ Reason: ${esc(why)}`);
     .then((st) => console.log(`[indexnow] ping status ${st}`)).catch((e) => console.error("[news]", e.message)), 180000);
   const bfLoop = async () => { if (gmail.enabled()) { try { await runBackfills(); } catch (e) { console.error("[backfill-loop]", e.message); } } setTimeout(bfLoop, 60000); };
   sendWelcomes().catch(()=>{});
-  startHttp();
   mailLoop(); tgLoop(); setTimeout(agLoop, 120000); setTimeout(bfLoop, 15000);
 })();

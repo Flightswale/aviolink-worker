@@ -52,7 +52,7 @@ async function extractPdfTexts(raw) {
 function last10(x) { const d = String(x || "").replace(/\D/g, ""); return d.length >= 10 ? d.slice(-10) : ""; }
 function mobileCandidates(text) {
   const out = [];
-  const re = /(?:contact|mobile|mob|phone|tel|cell|ph)\b[^\d\n]{0,25}?(?:\+?91[\s*\-]*|0)?([6-9]\d{4}[\s-]?\d{5})(?!\d)/gi;
+  const re = /(?:contact|mobile|mob|phone|tel|cell|ph)\b[^\d]{0,30}?(?:\+?91[\s*\-]*|0)?([6-9]\d{4}[\s-]?\d{5})(?!\d)/gi;
   for (const m of String(text || "").matchAll(re)) {
     if (/contact\s+us|call\s+us|help\s*desk|customer\s+care|call\s+cent/i.test(m[0])) continue;
     const d = m[1].replace(/\D/g, ""); if (!out.includes(d)) out.push(d);

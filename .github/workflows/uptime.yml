@@ -1,0 +1,16 @@
+name: Aviolink uptime
+# Every 15 minutes: is the server up AND reading mail? If not, this run fails and GitHub emails the account owner.
+on:
+  schedule: [{ cron: "*/15 * * * *" }]
+  workflow_dispatch: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check api.aviolink.in/health (3 tries)
+        run: |
+          for i in 1 2 3; do
+            out=$(curl -sS -m 20 -w ' HTTP %{http_code}' https://api.aviolink.in/health) && echo "$out" | grep -q '^ok HTTP 200' && { echo "UP: $out"; exit 0; }
+            echo "try $i: $out"; sleep 60
+          done
+          echo "::error::Aviolink is DOWN or not reading mail. Check Railway (plan/billing/deploy)."; exit 1

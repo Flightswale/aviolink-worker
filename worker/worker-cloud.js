@@ -391,6 +391,7 @@ async function notifyAgentWhatsApp(agency, p) {
 
 // ---------- agency directory (refreshed every 5 min) ----------
 let AGENCIES = [];
+let MAIL_LOOP_AT = Date.now(); // last finished mail-reading cycle (for /health)
 let DEFAULT_AGENCY = null;
 async function loadAgencies() {
   const BASE = "id,name,slug,plan,trial_ends_at,notify_email,owner_phone,whatsapp,forward_sources,telegram_chat_id,alerts_email";
@@ -1872,7 +1873,7 @@ function startHttp() {
         return;
       }
       if (await DASH.handle(req, res, u)) return;
-      if (u.pathname === "/health") { res.writeHead(200, { "content-type": "text/plain" }); return res.end("ok"); }
+      if (u.pathname === "/health") { const age = Math.round((Date.now() - MAIL_LOOP_AT) / 60000); const ok = age < 15; res.writeHead(ok ? 200 : 503, { "content-type": "text/plain" }); return res.end(ok ? "ok" : `mail reading stalled ${age} min`); }
       const page = (title, msg) => { res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         return res.end(`<!doctype html><meta name=viewport content="width=device-width,initial-scale=1"><title>Aviolink</title><body style="font-family:system-ui;background:#eef2fb;display:grid;place-items:center;min-height:100vh;margin:0"><div style="background:#fff;padding:32px;border-radius:14px;max-width:420px;text-align:center;box-shadow:0 8px 30px rgba(30,39,97,.15)"><h2 style="color:#1E2761">${title}</h2><p style="color:#374151;line-height:1.5">${msg}</p></div>`); };
       // Simple link: /connect/<agency-slug>  e.g. /connect/finch-travels
@@ -1959,7 +1960,7 @@ Reason: ${esc(why)}`);
     polling = true;
     try { await withTimeout(pollMailbox(), 300000); } catch (e) { console.error("[mail-error]", e.message); }
     if (gmail.enabled()) { try { await withTimeout(pollGmail(), 300000); } catch (e) { console.error("[gmail-loop]", e.message); } }
-    polling = false;
+    polling = false; MAIL_LOOP_AT = Date.now();
     setTimeout(mailLoop, CFG.pollSeconds * 1000);
   };
   const tgLoop = async () => { try { await pollTelegram(); } catch (e) { console.error("[tg-error]", e.message); } setTimeout(tgLoop, 3000); };

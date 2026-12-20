@@ -620,6 +620,13 @@ async function pollTelegram() {
       await tg("sendMessage", { chat_id: u.message.chat.id, text: r.ok ? `✅ Accepted by Meta: "${t.name}" to ${to} (msg ${r.id}). Delivery status will follow here.` : `❌ ${r.err}` });
       continue;
     }
+    if (txt.startsWith("/mobiles")) {
+      // Re-read ticket mails of bookings that have no client mobile (or only the agency's own number) and fill it in.
+      const chat = u.message.chat.id;
+      await tg("sendMessage", { chat_id: chat, text: "📱 Looking for client mobiles in ticket mails — this can take a few minutes…" });
+      fillMobiles(chat).catch((e) => tg("sendMessage", { chat_id: chat, text: `❌ /mobiles: ${e.message}` }));
+      continue;
+    }
     if (txt.startsWith("/backfill")) {
       const n = AGENCIES.filter((a) => a.gmail_refresh_token);
       for (const a of n) { await sb.from("agencies").update({ gmail_backfill_status: "pending" }).eq("id", a.id); a.gmail_backfill_status = "pending"; }
@@ -1469,6 +1476,29 @@ function diffItinerary(oldSegs, newSegs) {
   return { segments: out, cancelledOnly: out.every((s) => s.status === "CANCELLED" || s.status === "UNCHANGED") && out.some((s) => s.status === "CANCELLED") };
 }
 
+
+// /mobiles — fill missing client mobiles from each booking's own mails (Gmail-connected agencies)
+async function fillMobiles(chatId) {
+  let found = 0, checked = 0;
+  for (const a of AGENCIES.filter((x) => x.gmail_refresh_token && x.status !== "suspended")) {
+    const { data: bks } = await sb.from("bookings").select("pnr,mobile").eq("agency_id", a.id).limit(5000);
+    const todo = (bks || []).filter((b) => !b.mobile || isAgencyNumber(a, b.mobile));
+    if (!todo.length) continue;
+    const access = await gmailAccess(a);
+    for (const b of todo) {
+      checked++;
+      try {
+        const ids = await gmail.listIds(access, `"${b.pnr}" newer_than:365d -from:me -in:trash`, 10);
+        for (const id of ids) {
+          const raw = await gmail.getRaw(access, id);
+          const m = extractClientMobile(splitEmail(raw).body || "", a);
+          if (m) { await sb.from("bookings").update({ mobile: m }).eq("agency_id", a.id).eq("pnr", b.pnr); found++; break; }
+        }
+      } catch (e) { console.error("[mobiles]", b.pnr, e.message); }
+    }
+  }
+  await tg("sendMessage", { chat_id: chatId, text: `📱 Client mobiles: checked ${checked} booking(s) without a client number, found ${found} in their ticket mails.${checked - found ? `\n${checked - found} still have no client number in any mail — add it on the alert when sending.` : ""}` });
+}
 
 // /fetch PNR — every mail mentioning the PNR in the last 12 months, oldest first (ticket before change).
 async function fetchByKey(a, key, chatId) {

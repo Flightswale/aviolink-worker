@@ -1239,18 +1239,23 @@ async function pollMailbox() {
   try {
     // Process by time-window + own dedupe (mail_log), NOT by unread status —
     // a human opening a mail must never hide it from the system.
-    const uids = await client.search({ since: new Date(Date.now() - 3 * 86400000) });
+    const uids = await client.search({ since: new Date(Date.now() - (IMAP_CAUGHT_UP ? 3 : 14) * 86400000) }); // 14 days on the first run after a restart
+    IMAP_CAUGHT_UP = true;
     // FAST PATH: headers only for everything, one DB lookup for known ids, then
     // download full content ONLY for new mails — newest first.
     const envelopes = [];
     for await (const m of client.fetch(uids || [], { envelope: true, uid: true })) {
       envelopes.push({ uid: m.uid, mid: m.envelope?.messageId || `uid-${m.uid}`, subject: m.envelope?.subject || "(no subject)" });
     }
-    const { data: known } = await sb.from("mail_log").select("message_id")
-      .gte("created_at", new Date(Date.now() - 4 * 86400000).toISOString());
-    const knownIds = new Set((known || []).map((r) => r.message_id));
+    const knownIds = new Set();
+    const allMids = envelopes.map((e) => e.mid);
+    for (let i = 0; i < allMids.length; i += 200) {
+      const { data: known, error: kerr } = await sb.from("mail_log").select("message_id").in("message_id", allMids.slice(i, i + 200));
+      if (kerr) throw new Error("mail_log: " + kerr.message);
+      (known || []).forEach((r) => knownIds.add(r.message_id));
+    }
     const fresh = envelopes.filter((e) => !knownIds.has(e.mid)).sort((a, b) => b.uid - a.uid);
-    console.log(`[poll] ${envelopes.length} mails in 3-day window, ${fresh.length} new`);
+    console.log(`[poll] ${envelopes.length} mails in window, ${fresh.length} new`);
 
     for (const item of fresh) {
       const uid = item.uid;
@@ -1291,6 +1296,7 @@ async function gmailFail(a, e) {
   }
 }
 // Mails the agent SENT are never read (-from:me), spam IS read (airline mails land there), trash is not.
+let IMAP_CAUGHT_UP = false;
 const GMAIL_LIVE_Q = "newer_than:3d -from:me -in:trash -in:chats";
 // First poll after a (re)start looks back 14 days, so nothing is missed if the server was down for a while.
 const GMAIL_CATCHUP_Q = "newer_than:14d -from:me -in:trash -in:chats";

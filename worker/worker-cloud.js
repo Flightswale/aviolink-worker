@@ -1292,16 +1292,24 @@ async function gmailFail(a, e) {
 }
 // Mails the agent SENT are never read (-from:me), spam IS read (airline mails land there), trash is not.
 const GMAIL_LIVE_Q = "newer_than:3d -from:me -in:trash -in:chats";
+// First poll after a (re)start looks back 14 days, so nothing is missed if the server was down for a while.
+const GMAIL_CATCHUP_Q = "newer_than:14d -from:me -in:trash -in:chats";
+const GMAIL_CAUGHT_UP = new Set();
 async function pollGmail() {
   for (const a of AGENCIES.filter((x) => x.gmail_refresh_token && x.status !== "suspended")) {
     try {
       const access = await gmailAccess(a);
-      const ids = await gmail.listIds(access, GMAIL_LIVE_Q, 300);
+      const first = !GMAIL_CAUGHT_UP.has(a.id);
+      const ids = await gmail.listIds(access, first ? GMAIL_CATCHUP_Q : GMAIL_LIVE_Q, first ? 3000 : 300);
       const h = GMAIL_HEALTH.get(a.id) || {}; h.seen = ids.length; h.okAt = Date.now(); GMAIL_HEALTH.set(a.id, h);
       if (!ids.length) continue;
       const mids = ids.map((id) => `gm-${id}`);
-      const { data: known } = await sb.from("mail_log").select("message_id").in("message_id", mids);
-      const knownSet = new Set((known || []).map((r) => r.message_id));
+      const knownSet = new Set();
+      for (let i = 0; i < mids.length; i += 200) {
+        const { data: known, error: kerr } = await sb.from("mail_log").select("message_id").in("message_id", mids.slice(i, i + 200));
+        if (kerr) throw new Error("mail_log: " + kerr.message);
+        (known || []).forEach((r) => knownSet.add(r.message_id));
+      }
       const fresh = ids.filter((id) => !knownSet.has(`gm-${id}`)).reverse(); // oldest first: ticket before its change notice
       if (fresh.length) console.log(`[gmail] ${a.slug}: ${ids.length} in window, ${fresh.length} new`);
       for (const id of fresh) {
@@ -1309,6 +1317,7 @@ async function pollGmail() {
         const subject = (raw.match(/^Subject:\s*(.*)$/im) || [])[1] || "(no subject)";
         await processRaw(raw, `gm-${id}`, splitEmail(raw).subject || subject, a);
       }
+      if (first) { GMAIL_CAUGHT_UP.add(a.id); if (fresh.length) await adminCard(`🔄 <b>CATCH-UP</b> · 🏢 ${esc(a.name)}\nRead ${fresh.length} mail(s) from the last 14 days that arrived while the server was off.`); }
     } catch (e) { await gmailFail(a, e); }
   }
 }

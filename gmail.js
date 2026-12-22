@@ -59,10 +59,18 @@ const exchangeCode = (code) => tokenPost({ code, grant_type: "authorization_code
 const refreshAccess = (refresh_token) => tokenPost({ refresh_token, grant_type: "refresh_token" });
 
 async function gapi(access, pathAndQuery) {
-  const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/${pathAndQuery}`, { headers: { authorization: `Bearer ${access}` } });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(`gmail ${res.status}: ${data.error?.message || JSON.stringify(data).slice(0, 200)}`);
-  return data;
+  // Google allows a limited number of reads per minute per mailbox; on "quota exceeded" wait and retry instead of failing.
+  for (let attempt = 0; ; attempt++) {
+    const res = await fetch(`https://gmail.googleapis.com/gmail/v1/users/me/${pathAndQuery}`, { headers: { authorization: `Bearer ${access}` } });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok) return data;
+    const msg = data.error?.message || JSON.stringify(data).slice(0, 200);
+    if ((res.status === 429 || (res.status === 403 && /quota|rate limit/i.test(msg))) && attempt < 4) {
+      await new Promise((r) => setTimeout(r, [15000, 30000, 60000, 60000][attempt]));
+      continue;
+    }
+    throw new Error(`gmail ${res.status}: ${msg}`);
+  }
 }
 async function profile(access) { return gapi(access, "profile"); } // { emailAddress, messagesTotal }
 
